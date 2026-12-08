@@ -16,7 +16,7 @@ use hbb_common::{
         register_pk_response::Result::{TOO_FREQUENT, UUID_MISMATCH},
         *,
     },
-    tcp::FramedStream,
+    tcp::{Encrypt, FramedStream},
     timeout,
     tokio::{
         self,
@@ -31,7 +31,7 @@ use hbb_common::{
     AddrMangle, ResultType,
 };
 use ipnetwork::Ipv4Network;
-use sodiumoxide::crypto::sign;
+use sodiumoxide::crypto::{box_, secretbox, sign};
 use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -51,8 +51,33 @@ const REG_TIMEOUT: i64 = 30_000;
 type TcpStreamSink = SplitSink<Framed<TcpStream, BytesCodec>, Bytes>;
 type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungstenite::Message>;
 enum Sink {
-    TcpStream(TcpStreamSink),
+    /// The sending half and, once the client has run the key exchange, its encryption.
+    TcpStream(TcpStreamSink, Option<Encrypt>),
     Ws(WsSink),
+}
+
+enum KeyExchangeReply {
+    Key(secretbox::Key),
+    Invalid(String),
+    NotKeyExchange,
+}
+
+/// The client's answer to the server's KeyExchange: its ephemeral public key and the
+/// symmetric key sealed to ours (key exchange version 0: one key for both directions).
+fn key_exchange_reply(bytes: &[u8], our_sk_b: &box_::SecretKey) -> KeyExchangeReply {
+    let Ok(msg) = RendezvousMessage::parse_from_bytes(bytes) else {
+        return KeyExchangeReply::NotKeyExchange;
+    };
+    let Some(rendezvous_message::Union::KeyExchange(ex)) = msg.union else {
+        return KeyExchangeReply::NotKeyExchange;
+    };
+    if ex.keys.len() != 2 {
+        return KeyExchangeReply::Invalid("invalid key exchange message".to_owned());
+    }
+    match Encrypt::decode(&ex.keys[1], &ex.keys[0], our_sk_b) {
+        Ok(key) => KeyExchangeReply::Key(key),
+        Err(err) => KeyExchangeReply::Invalid(err.to_string()),
+    }
 }
 type Sender = mpsc::UnboundedSender<Data>;
 type Receiver = mpsc::UnboundedReceiver<Data>;
@@ -928,7 +953,11 @@ impl RendezvousServer {
         if let Some(sink) = sink.as_mut() {
             if let Ok(bytes) = msg.write_to_bytes() {
                 match sink {
-                    Sink::TcpStream(s) => {
+                    Sink::TcpStream(s, enc) => {
+                        let bytes = match enc.as_mut() {
+                            Some(enc) => enc.enc(&bytes),
+                            None => bytes,
+                        };
                         allow_err!(s.send(Bytes::from(bytes)).await);
                     }
                     Sink::Ws(ws) => {
@@ -1308,9 +1337,51 @@ impl RendezvousServer {
         } else {
             let mut framed = Framed::new(stream, BytesCodec::new());
             framed.codec_mut().set_max_packet_length(*MAX_MESSAGE);
+            // Offer the key exchange that clients run before sending a token (secure_tcp).
+            // Clients that do not want it skip this message and carry on in the clear.
+            let our_sk_b = match self.inner.sk.as_ref() {
+                Some(sk) => {
+                    let (our_pk_b, our_sk_b) = box_::gen_keypair();
+                    let mut msg_out = RendezvousMessage::new();
+                    msg_out.set_key_exchange(KeyExchange {
+                        keys: vec![sign::sign(&our_pk_b.0, sk).into()],
+                        ..Default::default()
+                    });
+                    timeout(30_000, framed.send(Bytes::from(msg_out.write_to_bytes()?)))
+                        .await??;
+                    Some(our_sk_b)
+                }
+                None => None,
+            };
             let (a, mut b) = framed.split();
-            sink = Some(Sink::TcpStream(a));
-            while let Ok(Some(Ok(bytes))) = timeout(30_000, b.next()).await {
+            sink = Some(Sink::TcpStream(a, None));
+            let mut decrypt: Option<Encrypt> = None;
+            let mut first = true;
+            while let Ok(Some(Ok(mut bytes))) = timeout(30_000, b.next()).await {
+                if let Some(dec) = decrypt.as_mut() {
+                    if dec.dec(&mut bytes).is_err() {
+                        log::warn!("Tcp connection from {:?}: decryption error", addr);
+                        break;
+                    }
+                } else if std::mem::take(&mut first) {
+                    if let Some(our_sk_b) = our_sk_b.as_ref() {
+                        match key_exchange_reply(&bytes, our_sk_b) {
+                            KeyExchangeReply::Key(k) => {
+                                decrypt = Some(Encrypt::new(k.clone()));
+                                if let Some(Sink::TcpStream(_, enc)) = sink.as_mut() {
+                                    *enc = Some(Encrypt::new(k));
+                                }
+                                log::debug!("Tcp connection from {:?} secured", addr);
+                                continue;
+                            }
+                            KeyExchangeReply::Invalid(err) => {
+                                log::warn!("Tcp connection from {:?}: {}", addr, err);
+                                break;
+                            }
+                            KeyExchangeReply::NotKeyExchange => {}
+                        }
+                    }
+                }
                 if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
                     break;
                 }

@@ -1,0 +1,4 @@
+target
+.git
+*.sqlite3*
+id_ed25519*

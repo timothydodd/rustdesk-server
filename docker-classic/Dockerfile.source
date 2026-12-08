@@ -1,0 +1,14 @@
+# Builds hbbs and hbbr from this source tree into the same layout as docker-classic/Dockerfile
+# (static binaries on scratch), so it is a drop-in replacement for rustdesk/rustdesk-server.
+#   docker buildx build --platform linux/amd64 -f docker-classic/Dockerfile.source -t <image> --push .
+FROM rust:1-alpine AS build
+RUN apk add --no-cache build-base perl
+WORKDIR /src
+COPY . .
+RUN cargo build --release --locked --bin hbbs --bin hbbr
+
+FROM scratch
+COPY --from=build /src/target/release/hbbs /usr/bin/hbbs
+COPY --from=build /src/target/release/hbbr /usr/bin/hbbr
+WORKDIR /root
+ENV HOME=/root
