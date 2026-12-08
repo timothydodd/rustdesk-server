@@ -2,7 +2,8 @@
 # (static binaries on scratch), so it is a drop-in replacement for rustdesk/rustdesk-server.
 #   docker buildx build --platform linux/amd64 -f docker-classic/Dockerfile.source -t <image> --push .
 FROM rust:1-alpine AS build
-RUN apk add --no-cache build-base perl
+RUN apk add --no-cache build-base perl pkgconf openssl-dev openssl-libs-static
+ENV OPENSSL_STATIC=1
 WORKDIR /src
 COPY . .
 RUN cargo build --release --locked --bin hbbs --bin hbbr
