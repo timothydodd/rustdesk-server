@@ -1,0 +1,101 @@
+name: drydock
+
+# This fork's own image (not upstream's build.yaml, which publishes to
+# rustdesk's Docker Hub and ghcr). Builds docker-classic/Dockerfile.source
+# (static hbbs and hbbr on scratch, linux/amd64), pushes it to
+# ghcr.io/<owner>/rustdesk-server, then copies it to Drydock (the home release
+# server and registry, registry.dodd.rocks, LAN only):
+#   push to master  -> rustdesk-server:latest
+#   v* tag          -> rustdesk-server:<version without v>, plus a Drydock
+#                      release with rustdesk-server-linux-amd64.zip (hbbs, hbbr)
+# The Drydock job runs on the self-hosted `drydock` runner in the home cluster.
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=sha,format=short
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker-classic/Dockerfile.source
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  drydock:
+    if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')
+    needs: image
+    runs-on: drydock
+    permissions:
+      contents: read
+      packages: read
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+      GH_TOKEN: ${{ github.token }}
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - name: image
+        run: |
+          tag=latest; [ "$GITHUB_REF_TYPE" = tag ] && tag="${GITHUB_REF_NAME#v}"
+          drydock-copy-image "$IMAGE:sha-${GITHUB_SHA::7}" rustdesk-server "$tag"
+      - if: github.ref_type == 'tag'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: release
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          # The binaries, straight out of the image just built.
+          mkdir -p pkg/rustdesk-server
+          crane auth login ghcr.io -u "$GITHUB_ACTOR" -p "$GITHUB_TOKEN" >/dev/null
+          crane export --platform linux/amd64 "$IMAGE:sha-${GITHUB_SHA::7}" - | tar -x -C pkg/rustdesk-server --strip-components=2 usr/bin/hbbs usr/bin/hbbr
+          (cd pkg && zip -qr ../rustdesk-server-linux-amd64.zip rustdesk-server)
+          # Notes: the GitHub release's, else the tag's message, else the commits since the last v* tag.
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body -q .body > notes.md 2>/dev/null || true
+          if ! grep -q '[^[:space:]]' notes.md && [ "$(git cat-file -t "$TAG")" = tag ]; then
+            git tag -l --format='%(contents)' "$TAG" > notes.md
+          fi
+          if ! grep -q '[^[:space:]]' notes.md; then
+            prev=$(git describe --tags --abbrev=0 --match 'v*' "$TAG^" 2>/dev/null || true)
+            git log --pretty='- %s' "${prev:+$prev..}$TAG" > notes.md
+          fi
+          pre=""; case "$TAG" in *-*) pre="--prerelease" ;; esac
+          drydock-release rustdesk-server "$TAG" --notes-file notes.md $pre rustdesk-server-linux-amd64.zip
